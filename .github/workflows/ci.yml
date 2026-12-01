@@ -74,18 +74,22 @@ jobs:
           php-version: '8.5'
           coverage: none
 
+      - uses: pnpm/action-setup@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: '**/pnpm-lock.yaml'
 
       - run: composer install --no-interaction --prefer-dist
-      - run: npm ci --no-audit --no-fund
+      - run: pnpm install --frozen-lockfile
 
       - name: Start WordPress
-        run: npx wp-env start
+        run: pnpm exec wp-env start
 
       - name: Integration tests
-        run: npm run test:php
+        run: pnpm run test:php
 
       - name: End-to-end tests
-        run: npm run test:e2e
+        run: pnpm run test:e2e
