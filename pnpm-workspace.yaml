@@ -1,0 +1,15 @@
+# Keep the flat node_modules tree npm installed, so wp-env and Playwright
+# find their dependencies where they did. Hoisted still installs from the
+# shared store, so the disk saving is unaffected.
+nodeLinker: hoisted
+
+# Wait a week before installing a newly published version. pnpm's setting is
+# in MINUTES: 7 days = 10080 minutes.
+minimumReleaseAge: 10080
+
+# pnpm 11 runs a dependency's install script only when it is named here (npm
+# ran them all), and an unanswered one fails the install.
+# - fs-ext-extra-prebuilt (optional, via @php-wasm/node) ships prebuilt
+#   binaries; its script only builds one with node-gyp when none fits.
+allowBuilds:
+  fs-ext-extra-prebuilt: false

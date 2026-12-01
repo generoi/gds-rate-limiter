@@ -267,10 +267,10 @@ curl -H "X-Rate-Limit-Self: $(wp rate-limit token)" https://example.com/sitemap_
 ```sh
 composer install
 composer test:unit    # the logic, without WordPress; the APCu and Redis tests where those are set up
-npm install
-npm run env:start
-npm run test:php      # in wp-env: the cache store and the logged-in check
-npm run test:e2e      # real requests to wp-env's site
+pnpm install
+pnpm run env:start
+pnpm run test:php     # in wp-env: the cache store and the logged-in check
+pnpm run test:e2e     # real requests to wp-env's site
 composer lint
 composer stan
 ```

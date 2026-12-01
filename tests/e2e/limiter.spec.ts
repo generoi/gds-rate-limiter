@@ -9,7 +9,7 @@ import { expect, test, type APIRequestContext } from '@playwright/test';
 test.describe.configure({ mode: 'serial' });
 
 function wp(...args: string[]): string {
-    return execFileSync('npx', ['wp-env', 'run', 'cli', 'wp', ...args], { encoding: 'utf8' });
+    return execFileSync('pnpm', ['exec', 'wp-env', 'run', 'cli', 'wp', ...args], { encoding: 'utf8' });
 }
 
 test.beforeEach(() => {
