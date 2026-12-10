@@ -378,7 +378,7 @@ final class RateLimiter
      */
     private function persistPendingEvents(): void
     {
-        if ($this->wpReady || $this->events === [] || ! function_exists('apcu_enabled') || ! apcu_enabled()) {
+        if ($this->wpReady || $this->events === [] || PHP_SAPI === 'cli' || ! function_exists('apcu_enabled') || ! apcu_enabled()) {
             return;
         }
         $existing = apcu_fetch(self::PENDING_EVENTS_KEY);
