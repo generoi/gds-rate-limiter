@@ -111,6 +111,37 @@ class PluginTest extends WP_UnitTestCase
         }
     }
 
+    public function test_flush_events_fires_wordpress_action(): void
+    {
+        $responder = new RecordingResponder;
+        $limiter = new RateLimiter(Options::from([
+            'limit' => 10,
+            'site_limit' => 2,
+            'surge_limit' => 1,
+            'store' => new CacheStore,
+            'log' => fn () => null,
+        ]), $responder);
+
+        $received = [];
+        $listener = function (string $event, string $message, array $context) use (&$received): void {
+            $received[] = compact('event', 'message', 'context');
+        };
+        add_action(RateLimiter::EVENT_HOOK, $listener, 10, 3);
+        try {
+            $limiter->check(['REMOTE_ADDR' => '203.0.113.10']);
+            $limiter->check(['REMOTE_ADDR' => '203.0.113.11']);
+            $limiter->check(['REMOTE_ADDR' => '203.0.113.12']);
+            $this->assertSame([], $received, 'buffered until flushEvents runs on plugins_loaded');
+
+            $limiter->flushEvents();
+            $this->assertCount(1, $received);
+            $this->assertSame('surge_started', $received[0]['event']);
+            $this->assertSame([], $limiter->pendingEvents());
+        } finally {
+            remove_action(RateLimiter::EVENT_HOOK, $listener, 10);
+        }
+    }
+
     private function priority(): ?int
     {
         global $wp_filter;
