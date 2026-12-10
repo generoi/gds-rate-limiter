@@ -16,6 +16,12 @@ final class Plugin
         // nothing has rendered yet.
         add_action('plugins_loaded', fn () => self::checkDeferred(), PHP_INT_MIN);
 
+        // After mu-plugins and plugins (such as gds-monitoring) have registered
+        // their listeners: flush any surge/store events recorded before WP loaded.
+        add_action('plugins_loaded', static function (): void {
+            RateLimiter::instance()?->flushEvents();
+        }, 20);
+
         // Last, so it follows the SEO plugin's rules.
         add_filter('robots_txt', function ($output) {
             $seconds = RateLimiter::instance()?->options->crawlDelay ?? 0;

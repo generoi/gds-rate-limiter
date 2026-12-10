@@ -27,6 +27,16 @@ final class RateLimiter
      */
     public const SELF_HEADER = 'X-Rate-Limit-Self';
 
+    /**
+     * WordPress action fired once plugins_loaded runs for surge start/end and
+     * store errors: `do_action('gds/rate_limiter/event', $event, $message, $context)`.
+     * Listeners (e.g. gds-monitoring) can forward these without gds-rate-limiter
+     * depending on them.
+     */
+    public const EVENT_HOOK = 'gds/rate_limiter/event';
+
+    private const PENDING_EVENTS_KEY = 'gds_rate_limiter_pending_events';
+
     private static ?self $instance = null;
 
     public readonly Limiter $limiter;
@@ -34,6 +44,11 @@ final class RateLimiter
     private bool $deferred = false;
 
     private bool $awaitsApiAuth = false;
+
+    /** @var list<array{event: string, message: string, context: array<string, mixed>}> */
+    private array $events = [];
+
+    private bool $wpReady = false;
 
     /**
      * Options that can't be read (a typo, a wrong type) are logged and leave
@@ -144,34 +159,53 @@ final class RateLimiter
             $decision = $this->limiter->hit($ip, self::isPrefetch($server));
         } catch (\Throwable $e) {
             // A store that breaks lets the request through.
-            $this->log('Store error: '.$e->getMessage(), failure: true);
+            $msg = 'Store error: '.$e->getMessage();
+            $this->log($msg, failure: true);
+            $this->recordEvent('store_error', $msg, ['error' => $e->getMessage()]);
 
             return;
         }
         if (($ended = $decision->surgeEnded) !== null) {
             // Before a start in the same request: the last surge ended first.
-            $this->log(sprintf(
+            $msg = sprintf(
                 'Surge ended: peak %d requests in %ds, refused %d requests from %d IPs over %ds',
                 $ended->peak,
                 $this->options->window,
                 $ended->refused,
                 $ended->ips,
                 $this->options->surgeFor,
-            ));
+            );
+            $this->log($msg);
+            $this->recordEvent('surge_ended', $msg, [
+                'peak' => $ended->peak,
+                'window' => $this->options->window,
+                'refused' => $ended->refused,
+                'ips' => $ended->ips,
+                'surge_for' => $this->options->surgeFor,
+            ]);
         }
         if ($decision->surgeStarted > 0) {
-            $this->log(sprintf(
+            $msg = sprintf(
                 'Surge: %d requests in %ds over the site limit of %d; each IP gets %d a window for %ds',
                 $decision->surgeStarted,
                 $this->options->window,
                 $this->options->siteLimit,
                 $this->options->surgeLimit,
                 $this->options->surgeFor,
-            ));
+            );
+            $this->log($msg);
+            $this->recordEvent('surge_started', $msg, [
+                'requests' => $decision->surgeStarted,
+                'window' => $this->options->window,
+                'site_limit' => $this->options->siteLimit,
+                'surge_limit' => $this->options->surgeLimit,
+                'surge_for' => $this->options->surgeFor,
+            ]);
         }
         if ($decision->allowed) {
             return;
         }
+        $this->persistPendingEvents();
         if ($decision->reason === 'surge' || $decision->reason === 'prefetch') {
             // Not logged per request: a surge is many of them, and its start
             // is logged once; a refused prefetch costs the visitor nothing.
@@ -288,6 +322,90 @@ final class RateLimiter
         }
 
         return $any;
+    }
+
+    /**
+     * Dispatches any events buffered before WordPress loaded (including ones
+     * stashed in APCu when an early 429 exited before plugins_loaded) and marks
+     * WordPress ready so later events fire immediately.
+     */
+    public function flushEvents(): void
+    {
+        $this->wpReady = true;
+        $queued = $this->drainPersistedEvents();
+        if ($this->events !== []) {
+            $queued = [...$queued, ...$this->events];
+            $this->events = [];
+        }
+        if (! function_exists('do_action')) {
+            return;
+        }
+        foreach ($queued as $item) {
+            do_action(self::EVENT_HOOK, $item['event'], $item['message'], $item['context']);
+        }
+    }
+
+    /**
+     * Events waiting for WordPress to load (useful in tests).
+     *
+     * @return list<array{event: string, message: string, context: array<string, mixed>}>
+     */
+    public function pendingEvents(): array
+    {
+        return $this->events;
+    }
+
+    /**
+     * @param  array<string, mixed>  $context
+     */
+    private function recordEvent(string $event, string $message, array $context = []): void
+    {
+        if ($this->wpReady && function_exists('do_action')) {
+            do_action(self::EVENT_HOOK, $event, $message, $context);
+
+            return;
+        }
+        $this->events[] = [
+            'event' => $event,
+            'message' => $message,
+            'context' => $context,
+        ];
+    }
+
+    /**
+     * When a request exits early with 429 before WordPress loads, carry any
+     * surge/store event across to the next allowed request via APCu.
+     */
+    private function persistPendingEvents(): void
+    {
+        if ($this->wpReady || $this->events === [] || PHP_SAPI === 'cli' || ! function_exists('apcu_enabled') || ! apcu_enabled()) {
+            return;
+        }
+        $existing = apcu_fetch(self::PENDING_EVENTS_KEY);
+        $merged = is_array($existing) ? array_merge($existing, $this->events) : $this->events;
+        if (count($merged) > 20) {
+            $merged = array_slice($merged, -20);
+        }
+        apcu_store(self::PENDING_EVENTS_KEY, $merged, 3600);
+        $this->events = [];
+    }
+
+    /**
+     * @return list<array{event: string, message: string, context: array<string, mixed>}>
+     */
+    private function drainPersistedEvents(): array
+    {
+        if (! function_exists('apcu_enabled') || ! apcu_enabled()) {
+            return [];
+        }
+        $existing = apcu_fetch(self::PENDING_EVENTS_KEY, $ok);
+        if (! $ok || ! is_array($existing)) {
+            return [];
+        }
+        apcu_delete(self::PENDING_EVENTS_KEY);
+
+        /** @var list<array{event: string, message: string, context: array<string, mixed>}> */
+        return array_values($existing);
     }
 
     /**

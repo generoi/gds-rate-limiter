@@ -419,4 +419,44 @@ class RateLimiterTest extends TestCase
             ini_set('error_log', (string) $log);
         }
     }
+
+    public function test_surge_start_and_end_record_pending_events(): void
+    {
+        $l = $this->limiter(['limit' => 10, 'site_limit' => 2, 'surge_limit' => 1, 'surge_for' => 60]);
+        $l->early(['REMOTE_ADDR' => '203.0.113.1'], []);
+        $l->early(['REMOTE_ADDR' => '203.0.113.2'], []);
+        $l->early(['REMOTE_ADDR' => '203.0.113.3'], []);
+
+        $events = $l->pendingEvents();
+        $this->assertCount(1, $events);
+        $this->assertSame('surge_started', $events[0]['event']);
+        $this->assertStringStartsWith('Surge: 3 requests in 60s over the site limit of 2', $events[0]['message']);
+        $this->assertSame(3, $events[0]['context']['requests']);
+
+        // Refused during surge, then advance past surge_for to trigger surge_ended.
+        $l->early(['REMOTE_ADDR' => '203.0.113.1'], []);
+        $this->now += 61;
+        $l->early(['REMOTE_ADDR' => '203.0.113.4'], []);
+
+        $events = $l->pendingEvents();
+        $this->assertCount(2, $events);
+        $this->assertSame('surge_ended', $events[1]['event']);
+        $this->assertStringStartsWith('Surge ended: peak ', $events[1]['message']);
+        $this->assertSame(1, $events[1]['context']['refused']);
+        $this->assertSame(1, $events[1]['context']['ips']);
+    }
+
+    public function test_store_error_records_pending_event(): void
+    {
+        $broken = $this->createMock(Store::class);
+        $broken->method('getMany')->willThrowException(new \RuntimeException('redis gone'));
+
+        $l = $this->limiter(['store' => $broken]);
+        $l->early(self::SERVER, []);
+
+        $events = $l->pendingEvents();
+        $this->assertCount(1, $events);
+        $this->assertSame('store_error', $events[0]['event']);
+        $this->assertSame('Store error: redis gone', $events[0]['message']);
+    }
 }
