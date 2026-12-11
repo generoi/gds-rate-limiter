@@ -312,6 +312,63 @@ class RateLimiterTest extends TestCase
         $this->assertFalse($l->awaitsApiAuth());
     }
 
+    /**
+     * A request early() left that nothing checked (its script ended before
+     * WordPress could tell who it was) is counted at shutdown, once, without
+     * an answer, which has gone out already; the ban it adds up to is the
+     * next checked request's.
+     */
+    public function test_a_deferred_request_nothing_checked_is_counted_at_shutdown(): void
+    {
+        $l = $this->limiter();
+        $cookie = ['wordpress_logged_in_abc' => 'forged'];
+        for ($i = 0; $i < 3; $i++) {
+            $l->early(self::SERVER, $cookie);
+            $l->settle(self::SERVER, loggedIn: false);
+            $l->settle(self::SERVER, loggedIn: false);
+        }
+        $this->assertSame([], $this->responder->rejected);
+        $this->assertSame(1, $l->limiter->bans('203.0.113.9'), 'the third, over the limit of 2, was banned');
+
+        $l->early(self::SERVER, []);
+        $this->assertCount(1, $this->responder->rejected);
+        $this->assertSame('banned', $this->responder->rejected[0]->reason);
+    }
+
+    public function test_shutdown_leaves_a_checked_request_and_a_logged_in_user_alone(): void
+    {
+        $l = $this->limiter();
+        $cookie = ['wordpress_logged_in_abc' => 'x'];
+        $l->early(self::SERVER, $cookie);
+        $l->late(self::SERVER, loggedIn: false);
+        $l->settle(self::SERVER, loggedIn: false);
+
+        $l->early(self::SERVER, $cookie);
+        $l->settle(self::SERVER, loggedIn: true);
+
+        $this->assertSame(1, $l->limiter->count('203.0.113.9'));
+    }
+
+    /**
+     * A SHORTINIT script never loads plugins, so nothing could check the
+     * request later: it's checked before WordPress, cookie and credentials
+     * or not.
+     *
+     * @runInSeparateProcess
+     *
+     * @preserveGlobalState disabled
+     */
+    public function test_a_shortinit_script_is_checked_before_wordpress(): void
+    {
+        define('SHORTINIT', true);
+        $l = $this->limiter();
+        for ($i = 0; $i < 3; $i++) {
+            $l->early(self::SERVER + ['HTTP_AUTHORIZATION' => 'Basic eDp5'], ['wordpress_logged_in_abc' => 'x']);
+        }
+
+        $this->assertCount(1, $this->responder->rejected);
+    }
+
     public function test_late_only_checks_what_early_left(): void
     {
         $l = $this->limiter();
