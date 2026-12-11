@@ -9,7 +9,8 @@ namespace GeneroWP\RateLimiter;
  * until WordPress can tell whether it's a logged-in user (who is never
  * limited), and so does every request when the store needs WordPress; the
  * mu-plugin runs those on plugins_loaded, or for credentials on a REST
- * request once WordPress serves it.
+ * request once WordPress serves it. One its script answered before any of
+ * that is counted at shutdown.
  */
 final class RateLimiter
 {
@@ -45,6 +46,9 @@ final class RateLimiter
 
     private bool $awaitsApiAuth = false;
 
+    /** False while settle() counts a request already answered. */
+    private bool $answer = true;
+
     /** @var list<array{event: string, message: string, context: array<string, mixed>}> */
     private array $events = [];
 
@@ -69,7 +73,17 @@ final class RateLimiter
         // WP-CLI and cron from the shell aren't visitors; the instance is
         // still there for `wp rate-limit`.
         if (PHP_SAPI !== 'cli') {
-            self::$instance->early($_SERVER, $_COOKIE);
+            $instance = self::$instance;
+            $instance->early($_SERVER, $_COOKIE);
+            if ($instance->deferred) {
+                register_shutdown_function(static function () use ($instance): void {
+                    // A store that needs WordPress can't count before it's loaded.
+                    if ($instance->options->store->needsWordPress() && ! function_exists('get_transient')) {
+                        return;
+                    }
+                    $instance->settle($_SERVER, function_exists('is_user_logged_in') && is_user_logged_in());
+                });
+            }
         }
 
         return self::$instance;
@@ -99,8 +113,11 @@ final class RateLimiter
         if ($this->skipped($cookies)) {
             return;
         }
-        $this->awaitsApiAuth = $this->options->trustApiCredentials && self::hasCredentials($server);
-        if ($this->awaitsApiAuth || $this->options->store->needsWordPress() || self::hasLoginCookie($cookies)) {
+        // A SHORTINIT script never loads plugins, so nothing would tell its
+        // user later: a cookie or credentials are no reason to wait there.
+        $user = ! (defined('SHORTINIT') && SHORTINIT);
+        $this->awaitsApiAuth = $user && $this->options->trustApiCredentials && self::hasCredentials($server);
+        if ($this->awaitsApiAuth || $this->options->store->needsWordPress() || ($user && self::hasLoginCookie($cookies))) {
             $this->deferred = true;
 
             return;
@@ -135,6 +152,24 @@ final class RateLimiter
     }
 
     /**
+     * At shutdown (boot() registers it): a request early() left that nothing
+     * checked, because its script answered before WordPress could tell who
+     * sent it. Counted, so it adds up to a ban, but not answered: the answer
+     * is out.
+     *
+     * @param  array<string,mixed>  $server
+     */
+    public function settle(array $server, bool $loggedIn): void
+    {
+        $this->answer = false;
+        try {
+            $this->late($server, $loggedIn);
+        } finally {
+            $this->answer = true;
+        }
+    }
+
+    /**
      * @param  array<string,mixed>  $server
      */
     public function check(array $server): void
@@ -144,7 +179,7 @@ final class RateLimiter
         }
         if (self::sent($server, self::WARM_HEADER, $this->warmToken())) {
             if ($this->busy()) {
-                $this->responder->reject(new Decision(false, $this->options->window, 'busy'), null);
+                $this->reject(new Decision(false, $this->options->window, 'busy'), null);
             }
 
             return;
@@ -209,7 +244,7 @@ final class RateLimiter
         if ($decision->reason === 'surge' || $decision->reason === 'prefetch') {
             // Not logged per request: a surge is many of them, and its start
             // is logged once; a refused prefetch costs the visitor nothing.
-            $this->responder->reject($decision, null);
+            $this->reject($decision, null);
 
             return;
         }
@@ -227,7 +262,7 @@ final class RateLimiter
                     $decision->retryAfter,
                 ));
             }
-            $this->responder->reject($decision, null);
+            $this->reject($decision, null);
 
             return;
         }
@@ -243,9 +278,21 @@ final class RateLimiter
             self::printable((string) ($server['HTTP_USER_AGENT'] ?? 'unknown'), 100),
         ));
 
-        $this->responder->reject($decision, $decision->escalate ? function () use ($ip): void {
+        $this->reject($decision, $decision->escalate ? function () use ($ip): void {
             $this->block($ip);
         } : null);
+    }
+
+    /**
+     * @param  callable():void|null  $after
+     */
+    private function reject(Decision $decision, ?callable $after): void
+    {
+        if ($this->answer) {
+            $this->responder->reject($decision, $after);
+        } elseif ($after !== null) {
+            $after();
+        }
     }
 
     /**

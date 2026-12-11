@@ -88,10 +88,17 @@ Never limited: logged-in users (a request with a login cookie waits until
 WordPress can check it, then runs first on `plugins_loaded`), REST requests
 with a valid application password or WooCommerce key (checked last on
 `rest_authentication_errors`, once the REST server has authenticated them;
-wrong credentials are counted), `allow`ed addresses and ranges, a
+wrong credentials are counted, and only the front controller waits for the
+REST server: on `wp-login.php`, `admin-ajax.php` and the like credentials are
+checked on `plugins_loaded`), `allow`ed addresses and ranges, a
 `rate_limit_bypass` cookie equal to `bypass_token`
 (for e2e runs against production), WP-CLI, WordPress's own requests to the
 site (see below), and private or reserved addresses.
+A request that waited and was answered before WordPress could check it (a
+script exiting on `muplugins_loaded` or early on `parse_request`) is counted
+at shutdown: not refused itself, but it adds up to a ban. A `SHORTINIT`
+script never loads plugins, so it's checked before WordPress whatever cookie
+or credentials it carries.
 A store that fails lets requests through, and so do options `boot()` can't
 read (logged as `[Rate Limit] Not booted: …`).
 
