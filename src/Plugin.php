@@ -63,10 +63,13 @@ final class Plugin
      * keys authenticate only once WordPress serves the REST API: its server
      * drops the user cached before then and authenticates again just ahead of
      * rest_authentication_errors, so those requests are checked there, last.
+     * Only the front controller runs the REST server (from wp(), on
+     * parse_request): wp-login.php, admin-ajax.php and the other scripts that
+     * load WordPress are checked now, whatever their URL says.
      */
     private static function checkDeferred(): void
     {
-        if (! RateLimiter::instance()?->awaitsApiAuth() || ! self::isRestRequest()) {
+        if (! RateLimiter::instance()?->awaitsApiAuth() || empty($GLOBALS['wp_did_header']) || ! self::isRestRequest()) {
             self::checkUnlessLoggedIn();
 
             return;
@@ -76,7 +79,14 @@ final class Plugin
 
             return $result;
         }, PHP_INT_MAX);
-        // A REST-looking URL that WordPress didn't serve as REST.
+        // A REST-looking URL that WordPress doesn't route to the REST server:
+        // first on parse_request, before anything there can answer it.
+        add_action('parse_request', function ($wp) {
+            if (! $wp instanceof \WP || empty($wp->query_vars['rest_route'])) {
+                self::checkUnlessLoggedIn();
+            }
+        }, PHP_INT_MIN);
+        // Where do_parse_request skipped the action.
         add_action('wp', fn () => self::checkUnlessLoggedIn(), PHP_INT_MIN);
     }
 
