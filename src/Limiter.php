@@ -54,16 +54,8 @@ final class Limiter
     private function decide(string $ip, bool $prefetch, ?string $subnet, array $keys, array $read, int $now): Decision
     {
         $o = $this->options;
-        foreach ($keys as $key) {
-            $until = $read["{$key}:banned"] ?? null;
-            $retry = $until === null ? 0 : max(0, $until - $now);
-            if ($retry > 0) {
-                // Counted for the log, which says a ban's 10th, 100th, …
-                // refusal rather than each one; it expires with the ban.
-                $refused = $o->store->increment("{$key}:refused", $retry);
-
-                return new Decision(false, $retry, 'banned', $key, $refused);
-            }
+        if (($banned = $this->servedBan($keys, $read, $now)) !== null) {
+            return $banned;
         }
 
         $surging = $o->siteLimit > 0 && ($read['site:surge'] ?? null) !== null;
@@ -105,6 +97,40 @@ final class Limiter
         }
 
         return $this->allow($ip, $count, $surging, (int) ($read['site:surge:peak'] ?? 0), $now);
+    }
+
+    /**
+     * An active ban of $ip or its subnet, without counting a request: for one
+     * that would otherwise wait for WordPress before it's refused.
+     */
+    public function banned(string $ip): ?Decision
+    {
+        $subnet = $this->options->subnetLimit > 0 ? Ip::subnet($ip) : null;
+        $keys = array_values(array_filter([$ip, $subnet]));
+        $read = $this->options->store->getMany(array_map(fn (string $k): string => "{$k}:banned", $keys));
+
+        return $this->servedBan($keys, $read, ($this->clock)());
+    }
+
+    /**
+     * @param  list<string>  $keys  the IP and its subnet
+     * @param  array<string,?int>  $read
+     */
+    private function servedBan(array $keys, array $read, int $now): ?Decision
+    {
+        foreach ($keys as $key) {
+            $until = $read["{$key}:banned"] ?? null;
+            $retry = $until === null ? 0 : max(0, $until - $now);
+            if ($retry > 0) {
+                // Counted for the log, which says a ban's 10th, 100th, …
+                // refusal rather than each one; it expires with the ban.
+                $refused = $this->options->store->increment("{$key}:refused", $retry);
+
+                return new Decision(false, $retry, 'banned', $key, $refused);
+            }
+        }
+
+        return null;
     }
 
     /**
