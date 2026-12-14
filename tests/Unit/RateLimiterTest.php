@@ -264,6 +264,64 @@ class RateLimiterTest extends TestCase
         $this->assertCount(1, $this->responder->rejected);
     }
 
+    /** A banned IP's made-up login cookie is refused before WordPress, not after it boots. */
+    public function test_a_banned_ip_with_a_made_up_login_cookie_is_refused_early(): void
+    {
+        $l = $this->limiter();
+        $this->requests($l, 3);
+        $this->assertCount(1, $this->responder->rejected);
+
+        $l->early(self::SERVER, ['wordpress_logged_in_abc' => 'x']);
+        $this->assertCount(2, $this->responder->rejected);
+        $this->assertSame('banned', $this->responder->rejected[1]->reason);
+
+        // Answered already: nothing left for WordPress to count.
+        $l->late(self::SERVER, loggedIn: false);
+        $this->assertCount(2, $this->responder->rejected);
+    }
+
+    /** A cookie shaped like a live session waits, so a logged-in user on a banned address isn't refused. */
+    public function test_a_banned_ip_with_a_session_shaped_cookie_waits_for_wordpress(): void
+    {
+        $l = $this->limiter();
+        $this->requests($l, 3);
+
+        $session = ['wordpress_logged_in_abc' => 'editor|'.($this->now + 3600).'|tok|'.str_repeat('a', 64)];
+        $l->early(self::SERVER, $session);
+        $l->late(self::SERVER, loggedIn: true);
+        $this->assertCount(1, $this->responder->rejected);
+
+        // One WordPress doesn't accept still gets the ban.
+        $l->early(self::SERVER, $session);
+        $l->late(self::SERVER, loggedIn: false);
+        $this->assertCount(2, $this->responder->rejected);
+        $this->assertSame('banned', $this->responder->rejected[1]->reason);
+    }
+
+    /** No ban, no early answer: the made-up cookie waits for WordPress as before. */
+    public function test_an_unbanned_ip_with_a_made_up_login_cookie_still_waits(): void
+    {
+        $l = $this->limiter();
+        $l->early(self::SERVER, ['wordpress_logged_in_abc' => 'x']);
+
+        $this->assertSame([], $this->responder->rejected);
+        $this->assertSame(0, $l->limiter->count('203.0.113.9'));
+    }
+
+    public function test_what_counts_as_a_session_cookie(): void
+    {
+        $hmac = str_repeat('0f', 32);
+        $live = 'user|'.($this->now + 1).'|token|'.$hmac;
+        $this->assertTrue(RateLimiter::hasSessionCookie(['wordpress_logged_in_abc' => $live], $this->now));
+        $this->assertTrue(RateLimiter::hasSessionCookie(['wordpress_sec_abc' => $live], $this->now));
+        $this->assertFalse(RateLimiter::hasSessionCookie(['wordpress_logged_in_abc' => 'user|'.$this->now.'|token|'.$hmac], $this->now), 'expired');
+        $this->assertFalse(RateLimiter::hasSessionCookie(['wordpress_logged_in_abc' => 'x'], $this->now));
+        $this->assertFalse(RateLimiter::hasSessionCookie(['wordpress_logged_in_abc' => 'user|soon|token|'.$hmac], $this->now));
+        $this->assertFalse(RateLimiter::hasSessionCookie(['wordpress_logged_in_abc' => 'user|'.($this->now + 1).'|token|nothex'], $this->now));
+        $this->assertFalse(RateLimiter::hasSessionCookie(['wordpress_logged_in_abc' => ['array']], $this->now));
+        $this->assertFalse(RateLimiter::hasSessionCookie(['other' => $live], $this->now));
+    }
+
     public function test_api_credentials_wait_for_wordpress_and_a_valid_one_passes(): void
     {
         $l = $this->limiter();

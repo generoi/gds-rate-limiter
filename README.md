@@ -85,7 +85,9 @@ That is also why nothing here is exempted by user agent, only by address
 (`allow`): an exception for a bot's name lets in anyone who claims it.
 
 Never limited: logged-in users (a request with a login cookie waits until
-WordPress can check it, then runs first on `plugins_loaded`), REST requests
+WordPress can check it, then runs first on `plugins_loaded`; from a banned
+address it waits only when its value looks like a live session, otherwise the
+ban is served before WordPress loads), REST requests
 with a valid application password or WooCommerce key (checked last on
 `rest_authentication_errors`, once the REST server has authenticated them;
 wrong credentials are counted, and only the front controller waits for the

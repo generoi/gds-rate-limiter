@@ -10,7 +10,8 @@ namespace GeneroWP\RateLimiter;
  * limited), and so does every request when the store needs WordPress; the
  * mu-plugin runs those on plugins_loaded, or for credentials on a REST
  * request once WordPress serves it. One its script answered before any of
- * that is counted at shutdown.
+ * that is counted at shutdown. A banned IP's login cookie only waits when it
+ * looks like a live session.
  */
 final class RateLimiter
 {
@@ -53,6 +54,8 @@ final class RateLimiter
     private array $events = [];
 
     private bool $wpReady = false;
+
+    private \Closure $clock;
 
     /**
      * Options that can't be read (a typo, a wrong type) are logged and leave
@@ -99,7 +102,8 @@ final class RateLimiter
         private Responder $responder = new Responder,
         ?\Closure $clock = null,
     ) {
-        $this->limiter = new Limiter($options, $clock);
+        $this->clock = $clock ?? fn (): int => time();
+        $this->limiter = new Limiter($options, $this->clock);
     }
 
     /**
@@ -117,7 +121,17 @@ final class RateLimiter
         // user later: a cookie or credentials are no reason to wait there.
         $user = ! (defined('SHORTINIT') && SHORTINIT);
         $this->awaitsApiAuth = $user && $this->options->trustApiCredentials && self::hasCredentials($server);
-        if ($this->awaitsApiAuth || $this->options->store->needsWordPress() || ($user && self::hasLoginCookie($cookies))) {
+        $needsWordPress = $this->options->store->needsWordPress();
+        $cookie = $user && self::hasLoginCookie($cookies);
+        if ($this->awaitsApiAuth || $needsWordPress || $cookie) {
+            // Waiting boots WordPress, and a made-up login cookie costs a
+            // client nothing: its ban is served now. A cookie shaped like a
+            // live session still waits, so a logged-in user on a banned
+            // address isn't refused.
+            if ($cookie && ! $this->awaitsApiAuth && ! $needsWordPress
+                && ! self::hasSessionCookie($cookies, ($this->clock)()) && $this->servedBan($server)) {
+                return;
+            }
             $this->deferred = true;
 
             return;
@@ -250,19 +264,7 @@ final class RateLimiter
         }
 
         if ($decision->reason === 'banned') {
-            // A ban is logged when it starts; after that only its 10th, 100th,
-            // 1000th … refusal, which says how hard a client keeps at it
-            // without a line per request (thousands a day from one scanner).
-            if (self::milestone($decision->count)) {
-                $this->log(sprintf(
-                    'Still banned: %s%s | refused %d times this ban | Retry-After: %ds',
-                    $ip,
-                    $decision->key !== $ip ? " ({$decision->key})" : '',
-                    $decision->count,
-                    $decision->retryAfter,
-                ));
-            }
-            $this->reject($decision, null);
+            $this->refuseBanned($ip, $decision);
 
             return;
         }
@@ -281,6 +283,53 @@ final class RateLimiter
         $this->reject($decision, $decision->escalate ? function () use ($ip): void {
             $this->block($ip);
         } : null);
+    }
+
+    /**
+     * Refuses the request now when its IP or subnet is banned; false when
+     * it isn't, or when the request is one check() never counts.
+     *
+     * @param  array<string,mixed>  $server
+     */
+    private function servedBan(array $server): bool
+    {
+        if (self::sent($server, self::SELF_HEADER, $this->selfToken()) || self::sent($server, self::WARM_HEADER, $this->warmToken())) {
+            return false;
+        }
+        $ip = $this->options->clientIp->resolve($server);
+        if ($ip === null || Ip::matches($ip, $this->options->allow)) {
+            return false;
+        }
+        try {
+            $decision = $this->limiter->banned($ip);
+        } catch (\Throwable) {
+            return false; // check() logs the store error once WordPress has loaded
+        }
+        if ($decision === null) {
+            return false;
+        }
+        $this->refuseBanned($ip, $decision);
+
+        return true;
+    }
+
+    /**
+     * A ban is logged when it starts; after that only its 10th, 100th, 1000th
+     * … refusal, which says how hard a client keeps at it without a line per
+     * request (thousands a day from one scanner).
+     */
+    private function refuseBanned(string $ip, Decision $decision): void
+    {
+        if (self::milestone($decision->count)) {
+            $this->log(sprintf(
+                'Still banned: %s%s | refused %d times this ban | Retry-After: %ds',
+                $ip,
+                $decision->key !== $ip ? " ({$decision->key})" : '',
+                $decision->count,
+                $decision->retryAfter,
+            ));
+        }
+        $this->reject($decision, null);
     }
 
     /**
@@ -482,6 +531,28 @@ final class RateLimiter
     {
         foreach (array_keys($cookies) as $name) {
             if (str_starts_with((string) $name, 'wordpress_logged_in_') || str_starts_with((string) $name, 'wordpress_sec_')) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * A login cookie whose value has the shape of a WordPress session that
+     * hasn't expired: `user|expiry|token|hmac`. Only WordPress can tell
+     * whether it's real; this tells one worth waiting for from a made-up one.
+     *
+     * @param  array<string,mixed>  $cookies
+     */
+    public static function hasSessionCookie(array $cookies, int $now): bool
+    {
+        foreach ($cookies as $name => $value) {
+            if (! is_string($value) || ! (str_starts_with((string) $name, 'wordpress_logged_in_') || str_starts_with((string) $name, 'wordpress_sec_'))) {
+                continue;
+            }
+            $parts = explode('|', $value);
+            if (count($parts) === 4 && ctype_digit($parts[1]) && (int) $parts[1] > $now && preg_match('/^[0-9a-f]{64}$/', $parts[3]) === 1) {
                 return true;
             }
         }
