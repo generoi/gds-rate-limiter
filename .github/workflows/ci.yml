@@ -35,8 +35,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The oldest the package supports and the newest.
-        php: ['8.1', '8.5']
+        # The oldest the dev tools install on (laravel/pint needs 8.3) and the newest.
+        php: ['8.3', '8.5']
     services:
       redis:
         image: redis:7
