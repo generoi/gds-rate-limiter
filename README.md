@@ -283,3 +283,6 @@ pnpm run test:e2e     # real requests to wp-env's site
 composer lint
 composer stan
 ```
+
+A site can run the same tests against the versions of WordPress and the plugins
+that it has installed, see `tests/bootstrap-site.php`.
